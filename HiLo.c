@@ -3,6 +3,7 @@
 #include <stdint.h> // uint8_t etc
 #include <stdarg.h> // __VA_ARGS__ etc
 #include <string.h> // strlen, strcpy
+#include <wctype.h> // wide (unicode) chars in ID's
 
 // determine nofargs for variadic macros https://stackoverflow.com/questions/2124339/c-preprocessor-va-args-number-of-arguments
 //ToDo long macro use only for testing, remove check later
@@ -32,9 +33,7 @@ typedef uint32_t idx; // negative index off memHi
 typedef uint32_t off; // offset off memLo >>2
 // Note: body addrs are at word boundaries, so 2 lsb's are always 0;
 // they are shifted out to enlarge potential memory space to 16GB
-// In theory
-//      idx allows for 64 GB headerspace
-//      off allows for 16 GB bodyspace
+// In theory, idx allows for 64 GB headerspace, off allows for 16 GB bodyspace
 
 #define tag(t) (t&3)
 int isREF(tval t) { return (((t)&3)==REF); }
@@ -181,7 +180,7 @@ byte *c(href n) { // array of data bytes
 |***             Memory Layout         ***|
 \*****************************************/
 
-// Growing refers to the capability to create a node incrementally (see later).
+// Growing refers to the capability to create a node incrementally (see below).
 // bodiesHi points beyond bodies, or the start of a growing node; here points beyond it
 
 int MEMSIZE; // configured
@@ -602,7 +601,7 @@ void appendBigNode(idx n) {
 
 // An Anchored Node is a node the content of which will never be moved
 // (in a compactifying garbage collector this isn't normally guaranteed)
-// a relevant use-case is the ability to maintain pointers within nodes
+// a relevant use-case is the ability to maintain pointers inside nodes
 // * if the node fits in a header, it is put there as a normal node (headers are never moved)
 // * otherwise a header and body are placed in header space
 // when the node becomes unused, the entire header and body are converted to (unused) headers
@@ -959,8 +958,6 @@ int lenLLst(tval t,int idx) {
     return i;
 }
 
-
-
 /*****************************************\
 |***              enum's               ***|
 \*****************************************/
@@ -1292,15 +1289,6 @@ void initBuiltins() {
     lbraSemiRbraSym = Ci(Builtins,11);
     UNITs = Ci(Builtins,21);
     EXPs = Ci(Builtins,22);
-    numSym = Ci(Builtins,23);
-    dtaSym = Ci(Builtins,25);
-    refSym = Ci(Builtins,27);
-    ampSym = Ci(Builtins,28);
-    bckqSym = Ci(Builtins,29);
-    atSym = Ci(Builtins,30);
-    atiSym = Ci(Builtins,31);
-    uscSym = Ci(Builtins,32);
-    eqSym = Ci(Builtins,33);
 }
 tval parSepaSym(char par, char sepa) {
     int res = 0;
@@ -1331,7 +1319,6 @@ typedef enum tokenT { REFt=0,
         nm[NUMt]="NUMt"; nm[DTAt]="DTAt"; nm[CHRt]="CHRt"; nm[REFt]="REFt"; nm[SYMt]="SYMt"; \
         nm[LPARt]="LPARt"; nm[SEPAt]="SEPAt"; nm[RPARt]="RPARt"; nm[OPCt]="OPCt"; nm[PSt]="PSt"; \
         nm[FWRDt]="FWRDt"; nm[FSTRt]="FSTRt"; nm[SPCt]="SPCt"; nm[EOFt]="EOFt"
-
 
 NEW_POOL(RDRpool); // parse-tree types
 
@@ -1444,34 +1431,94 @@ tval *scanNum(entryP ep, int num, int sgn, int prep, tval *pT) {
     }
     return pT;
 }
-int extras;
-
-tval scan() {
-    tval V, T = 0, *pT = &T;
-    TSubscribe(&T);
-    href X=noh;
-    HSubscribe(&X);
-
-    int num, sgn, len, prep, ep;
-    char *stre;
-
-    int stat = 0;
-    tval *tvs, *cds, *p;
-
+typedef struct scanOptions {
+    int lineContinuation; // e.g. in C macros
+    int percentComment; // e.g. in Prolog
+    int hashComment; // e.g. in bash
+    int hashDTAprefix; // e.g. in bash
+    int exclamationComment; // e.g. in TeX
+    int angleparens; // <...> are parentheses
+    int underscorestartsID; // e.g. _id
+    int ampersandstartsID; // e.g. &id
+    int atsymbolstartsID; // e.g. @id
+    int dollarstartsID; // e.g. $id
+    int dotissepa; // e.g. 127.0.0.1
+    int colonissepa; // e.g. 2001:0DB8::ABCD:0000:0000:1234
+} scanOptions;
+#define SCANOPTIONS_DEFAULTS { \
+    .lineContinuation = 0, \
+    .percentComment = 0, \
+    .hashComment = 0, \
+    .hashDTAprefix = 0, \
+    .exclamationComment = 0, \
+    .angleparens = 1, \
+    .underscorestartsID = 0, \
+    .ampersandstartsID = 0, \
+    .atsymbolstartsID = 0, \
+    .dollarstartsID = 0, \
+    .dotissepa = 0, \
+    .colonissepa = 0, \
+    }
+scanOptions scanoptions;
+void initScanner(scanOptions *opts) {
+    *opts = (scanOptions)SCANOPTIONS_DEFAULTS;
+}
+#define WHEN(x) if (!opts->x) break;
+tval scan(const scanOptions* opts) {
+    tval T = 0, *pT = &T; TSubscribe(&T);
+    href X=noh; HSubscribe(&X);
     INITC; READC; READC;
     for (;;) {
-        if (extras) {
-
+        if (opts) {
+            switch (THISC) {
+                case '\\': WHEN(lineContinuation);
+                    if (NEXTC=='\n') {
+                        READC;
+                    }
+                    goto whitespace;
+                case '%': WHEN(percentComment);
+                    if (NEXTC==' '||NEXTC=='\t') goto opc;
+                    goto linecomment;
+                case '#':
+                    if (opts->hashDTAprefix && NEXTC >= '0' && NEXTC <= '9') goto prefixednum;
+                    if (opts->hashComment) goto linecomment;
+                    break;
+                case '!': WHEN(exclamationComment);
+                    if (NEXTC==' '||NEXTC=='\t') goto opc;
+                    goto linecomment;
+                case '<': WHEN(angleparens);
+                    if (NEXTC==' '||NEXTC=='\t'||
+                        NEXTC=='!'||NEXTC=='#'||NEXTC=='$'||NEXTC=='%'||NEXTC=='^'||NEXTC=='&'||/*NEXTC=='+'||*/NEXTC=='-'||NEXTC=='*'||NEXTC=='/'||
+                        NEXTC=='='||NEXTC=='?'||NEXTC=='|'||NEXTC=='~'||NEXTC=='`'||NEXTC=='<'||NEXTC=='>'||NEXTC==':') goto opc;
+                    goto lpar;
+                case '>': WHEN(angleparens);
+                    if (PREVC==' '||PREVC=='\t'||
+                        PREVC=='#'||PREVC=='$'||PREVC=='&'||/*PREVC=='+'||*/PREVC=='-'||PREVC=='*'||PREVC=='/'||
+                        PREVC=='<'||PREVC==':') goto opc;
+                    goto rpar;
+                case '_': WHEN(underscorestartsID);
+                    goto id;
+                case '&': WHEN(ampersandstartsID);
+                    goto id;
+                case '@': WHEN(atsymbolstartsID);
+                    goto id;
+                case '$': WHEN(dollarstartsID);
+                    goto id;
+                case '.': WHEN(dotissepa);
+                    if (NEXTC=='+'||NEXTC=='*'||NEXTC=='/'||NEXTC=='='||NEXTC=='?'||NEXTC=='^'||NEXTC=='|'||NEXTC=='`'
+                        ||NEXTC=='-'||NEXTC=='!'||NEXTC=='#'||NEXTC=='<'||NEXTC=='>'||NEXTC=='.'||NEXTC==':') goto opc;
+                    goto separator;
+                case ':': WHEN(colonissepa);
+                    if (NEXTC=='+'||NEXTC=='*'||NEXTC=='/'||NEXTC=='='||NEXTC=='?'||NEXTC=='^'||NEXTC=='|'||NEXTC=='`'
+                        ||NEXTC=='-'||NEXTC=='!'||NEXTC=='#'||NEXTC=='<'||NEXTC=='>'||NEXTC=='.'||NEXTC==':') goto opc;
+                    goto separator;
+            }
         }
         switch (THISC) {
-//            case '\\': // line continuation (only used to test-parse C src
-//                if (NEXTC=='\n') {
-//                    READC;
-//                }
-//                // fallthrough intended
             case ' ': case '\n': case '\r': case '\t': case '\v': case '\f':
-                break;
-            case '-': case '#': // if num: negative number or data (DTA) point, if non-num: operator
+                whitespace: break;
+            case '-':
+                prefixednum: // THISC is - (negative num) or (opc) or # and hashDTAprefix
                 if (NEXTC >= '0' && NEXTC <= '9') {
                     READC;
                     pT = scanNum(THISC == '0'?digitZero:decimalNumber,THISC-'0', (PREVC == '-' ? -1 : 1), PREVC, pT);
@@ -1501,7 +1548,6 @@ tval scan() {
                 pT = append1(pT, asDTA(REFt), encHref(X));
                 X = noh;
                 break;
-            case '_': case '&': case '@': case '$':
             case 'A': case 'B': case 'C': case 'D': case 'E': case 'F': case 'G':
             case 'H': case 'I': case 'J': case 'K': case 'L': case 'M': case 'N':
             case 'O': case 'P': case 'Q': case 'R': case 'S': case 'T': case 'U':
@@ -1510,6 +1556,7 @@ tval scan() {
             case 'h': case 'i': case 'j': case 'k': case 'l': case 'm': case 'n':
             case 'o': case 'p': case 'q': case 'r': case 's': case 't': case 'u':
             case 'v': case 'w': case 'x': case 'y': case 'z': //id
+                id:
                 growNode();
                 do {
                     growByte(THISC);
@@ -1518,39 +1565,44 @@ tval scan() {
                 pT = append1(pT, asDTA(SYMt), encHref(X));
                 X = noh;
                 continue;
-            case '<':
-                if (NEXTC==' '||NEXTC=='\t'||
-                    NEXTC=='!'||NEXTC=='#'||NEXTC=='$'||NEXTC=='%'||NEXTC=='^'||NEXTC=='&'||/*NEXTC=='+'||*/NEXTC=='-'||NEXTC=='*'||NEXTC=='/'||
-                    NEXTC=='='||NEXTC=='?'||NEXTC=='|'||NEXTC=='~'||NEXTC=='`'||NEXTC=='<'||NEXTC=='>'||NEXTC==':') goto opc;
-                // fallthrough intended
             case '(': case '{': case '[':
+                lpar:
                 pT = append1(pT, asDTA(LPARt), asDTA(THISC));
                 break;
-            case ')': case '}': case ']': case '>':
+            case ')': case '}': case ']':
+                rpar:
                 pT = append1(pT, asDTA(RPARt), asDTA(THISC));
                 break;
-            case '.': case ':':
-                if (NEXTC=='+'||NEXTC=='*'||NEXTC=='/'||NEXTC=='='||NEXTC=='?'||NEXTC=='^'||NEXTC=='|'||NEXTC=='`'
-                    ||NEXTC=='-'||NEXTC=='!'||NEXTC=='#'||NEXTC=='<'||NEXTC=='>'||NEXTC=='.'||NEXTC==':') goto opc;
-                // fallthrough intended
             case ',': case ';':
+                separator:
                 pT = append1(pT, asDTA(SEPAt), asDTA(THISC));
                 break;
             case '/':
                 switch (READC) {
                     case '/':
+                        linecomment:
                         while (READC!='\n') {}
                         break;
                     case '*':
-                        while (READC!='*' || NEXTC!='/') {}
-                        READC;
+                        int depth = 1; // Start at 1 for outer /*
+                        while (depth > 0) {
+                            READC;
+                            if (THISC == '*' && NEXTC == '/') {
+                                depth--;
+                                READC;
+                            } else if (THISC == '/' && NEXTC == '*') {
+                                depth++;
+                                READC;
+                            }
+                        }
                         break;
                     default:
                         goto opc;
                 }
                 break;
-            /*case '-':*/ case '+': case '*': /*case '/':*/ case '!': /*case '#': case '$':*/ case '%':
-                case '^': /*case '&':*/ case '=': case '?': case '|': case '~': case '`':
+            case '_': case '&': case '@': case '$': case '.': case ':':
+            /*case '-':*/ case '+': /*case '*': case '/':*/ case '!': case '#': /*case '$':*/ case '%':
+            case '^': /*case '&':*/ case '=': case '?': case '|': case '~': case '`':
             opc:
                 growNode();
                 growByte(THISC);
@@ -1573,4 +1625,315 @@ tval scan() {
       breakouter:
         READC;
     }
+}
+
+/*****************************************\
+|***              Parser               ***|
+\*****************************************/
+
+// to check balancing parentheses:
+tval invpar(tval par) {
+    switch ((char) (unTAGD(par))) {
+        case '(': return asDTA(')');
+        case '[': return asDTA(']');
+        case '{': return asDTA('}');
+        case '<': return asDTA('>');
+        case ')': return asDTA('(');
+        case ']': return asDTA('[');
+        case '}': return asDTA('{');
+        case '>': return asDTA('<');
+    }
+}
+
+// parser has internal states, externally visible parse-node types, and subject types
+// internal types are values but external types, ops, ids: symbols in the parse tree
+NEW_POOL(PARSERpool); // parse-tree types
+NEW_POOL(LOpool); // 'Lo' delegates'
+NEW_POOL(DLGTpool); // identifiers
+NEW_POOL(OPpool); // operators
+
+//token mngmnt
+#define nextT T = Ci(h, 0); h = decHref(T)
+#define popT T = pop(); h = decHref(T)
+
+// internal parser states and types
+typedef enum pstateT { DONE=MaxTokenT,
+    EXPx, NESTx, UNITx,
+    EXPSp, UNITSp, NESTEXPp, DLGTp, OPp,
+    DLGT, NESTEXP, OP, UNITS, EXPS, RAWVAL, MaxPstateT
+} pstateT;
+#define pstateTs \
+nm[DONE]="DONE", nm[EXPx]="EXPx", nm[NESTx]="NESTx", nm[UNITx]="UNITx", \
+nm[EXPSp]="EXPSp", nm[UNITSp]="UNITSp", nm[NESTEXPp]="NESTEXPp", nm[DLGTp]="DLGTp", nm[OPp]="OPp", \
+nm[DLGT]="DLGT", nm[NESTEXP]="NESTEXP", nm[OP]="OP", nm[UNITS]="UNITS", nm[EXPS]="EXPS", nm[RAWVAL]="RAWVAL"
+
+//external parse-tree types
+tval SPCh, VALh, IDh, NESTh, UNITSh, DLGTh, NESTEXPh, OPh, EXPSh, UNITSe, NESTSe, EXPSe;
+void initParserHooks() {
+    SPCh = symbol(PARSERpool, rawKey, (key)"SPCh");
+    VALh = symbol(PARSERpool, rawKey, (key)"VALh");
+    IDh = symbol(PARSERpool, rawKey, (key)"IDh");
+    NESTh = symbol(PARSERpool, rawKey, (key)"NESTh");
+    UNITSh = symbol(PARSERpool, rawKey, (key)"UNITSh");
+    DLGTh = symbol(PARSERpool, rawKey, (key)"DLGTh");
+    NESTEXPh = symbol(PARSERpool, rawKey, (key)"NESTEXPh");
+    OPh = symbol(PARSERpool, rawKey, (key)"OPh");
+    EXPSh = symbol(PARSERpool, rawKey, (key)"EXPSh");
+    UNITSe = symbol(PARSERpool, rawKey, (key)"UNITSe");
+    NESTSe = symbol(PARSERpool, rawKey, (key)"NESTSe");
+    EXPSe = symbol(PARSERpool, rawKey, (key)"EXPSe");
+}
+
+int pNODLGTS = 0; //1: Lisp-like syntax: `f(` isn't delegate call but a sym followed by a list. Hence, `sym nest*` becomes just `sym`
+#define GOTOp(st) pstate = st; continue
+#define RETURNp H = S; pstate = unTAGD(Ci(H,1)); S = decHref(Ci(S,0)); break
+tval parse(tval t) {
+    //fprintf(stdout,"parse(%d)\n",t/4);
+    href S=noh, H=noh;  HSubscribe(&S,&H); // H is set by RETURN
+    tval T=t, U=0, X=0; TSubscribe(&T,&U,&X);
+    pstateT pstate;
+    tLINK(S, asDTA(DONE));
+    pstate = EXPx;
+    for (;;) {
+        //dumpLList(0,decHref(T),0);
+        switch (pstate) {
+            case EXPx:
+                //fprintf(stdout,"dbpq  EXPx "); dumpNode(T);
+                tLINK(S, asDTA(UNITSp), 0);
+                GOTOp(UNITx);
+            case UNITx:
+                //fprintf(stdout,"dbpq  UNITx "); dumpNode(T);
+                switch (unTAGD(Ci(decHref(T),1))) {
+                    case NUMt: case DTAt: case REFt:
+                        U = encHref(tNODE(VALh,Ci(decHref(T),2)));
+                        //fprintf(stdout,"dbpq  UNITx>> "); dumpNode(U);
+                        T = Ci(decHref(T),0);
+                        RETURNp; // x
+                    case SYMt:
+                        U = Ci(decHref(T),2); // Symbol
+                        //if (strsz(decHref(U))==2 && ci(decHref(U),0)=='&') { // To Do this hack only one &
+                        //    U = ampSym;
+                        //} else {
+                            U = symbol(DLGTpool, strKey, (key)U);
+                        //}
+                        T = Ci(decHref(T),0);
+                        if (unTAGD(Ci(decHref(T),1)) != LPARt || pNODLGTS) { // not f( or not accepting dlgt call
+                            U = encHref(tNODE(IDh,U));
+                            //fprintf(stdout,"dbpq  SYMt>> "); dumpNode(U);
+                            RETURNp;
+                        }
+                        tLINK(S, asDTA(DLGTp), U, 0);
+                        GOTOp(NESTx);
+                    case LPARt: // keeps Lpar, Sepa and Accumulator
+                        //fprintf(stdout,"dbpq  UNITx-LPARt "); dumpNode(T);
+                        tLINK(S,  asDTA(NESTEXPp), 0);
+                        GOTOp(NESTx);
+                    case OPCt:
+                        //fprintf(stdout,"dbpq  UNITx-OPCt "); dumpNode(T);
+                        U = symbol(OPpool, strKey, (key)(Ci(decHref(T),2)));
+                        T = Ci(decHref(T),0);
+                        tLINK(S, asDTA(OPp), U, 0);
+                        GOTOp(UNITx);
+                    default:
+                        dumpLList(0,T,20);
+                        error("Unexpected token, expected UNIT");
+                }
+                break;
+            case NESTx:
+                //fprintf(stdout,"dbpq  NESTx "); dumpNode(T);
+                U = Ci(decHref(T),2); // lpar
+                T = Ci(decHref(T),0);
+                if (unTAGD(Ci(decHref(T),1)) == RPARt) {
+                    assert(Ci(decHref(T),2)==invpar(U),"Rpar Mismatch");
+                    T = Ci(decHref(T),0);
+                    U = encHref(tNODE(NESTh,parSepaSym(unTAGD(U),0)));
+                    //fprintf(stdout,"dbpq  NESTx>> "); dumpNode(U);
+                    RETURNp; // ()
+                }
+                tLINK(S,  asDTA(EXPSp), U, 0, 0);
+                GOTOp(EXPx);
+            case UNITSp:
+                //fprintf(stdout,"dbpq  UNITSp "); dumpNode(T);
+                Ci(H,2) = encHref(tNODE(UNITSe, U, Ci(H,2))); // extend list of units
+                if (unTAGD(Ci(decHref(T),1)) == EOFt || unTAGD(Ci(decHref(T),1)) == RPARt || unTAGD(Ci(decHref(T),1)) == SEPAt ) {
+                    X = revLLst(Ci(H,2),2);
+                    U = encHref(tNODE(UNITSh,X,asNUM(lenLLst(X,2))));
+                    //fprintf(stdout,"dbpq  UNITSp>> "); dumpNode(U);
+                    RETURNp;
+                }
+                S = H;
+                GOTOp(UNITx);
+            case DLGTp:
+                //fprintf(stdout,"dbpq  DLGTp "); dumpNode(T);
+                Ci(H,3) = encHref(tNODE(NESTSe, U, Ci(H,3))); // extend list of nests
+                if (unTAGD(Ci(decHref(T),1)) == LPARt ) {
+                    S = H;
+                    GOTOp(NESTx);
+                }
+                //// pattern f(...) parens with 0 args
+                //U=revNXT(Ci(H,V3)); growNode(); growTval(Ci(H,V2)); growNodeLst(U); U = encHref(placeGrown(0,0));
+                X = revLLst(Ci(H,3),2);
+                U = encHref(tNODE(DLGTh,Ci(H,2),X,asNUM(lenLLst(X,2))));
+                //fprintf(stdout,"dbpq  DLGTp>> "); dumpNode(U);
+                RETURNp; // f(...)
+            case NESTEXPp:
+                //fprintf(stdout,"dbpq  NESTEXPp "); dumpNode(T);
+                Ci(H,2) = encHref(tNODE(NESTSe, U, Ci(H,2))); // extend list of nests
+                //// pattern {;}(...) parens with 0 args
+                //U=revNXT(Ci(H,V2)); growNode(); growTval(EXPs); growNodeLst(U); U = encHref(placeGrown(0,0));
+                X = revLLst(Ci(H,2),2);
+                U = encHref(tNODE(NESTEXPh,X,asNUM(lenLLst(X,2))));
+                //fprintf(stdout,"dbpq  NESTEXPSp>> "); dumpNode(U);
+                RETURNp; // <.>(...)
+            case OPp:
+                //fprintf(stdout,"dbpq  OPp "); dumpNode(T);
+                //growNode(); growTval(Ci(H,V2)); growTval(U); U = encHref(placeGrown(0,0));
+                U = encHref(tNODE(OPh,Ci(H,2),U));
+                //fprintf(stdout,"dbpq  OPp>> "); dumpNode(U);
+                RETURNp; // op(...)
+            case EXPSp:
+                //fprintf(stdout,"dbpq  EXPSp "); dumpNode(T);
+                Ci(H,4) = encHref(tNODE(EXPSe, U, Ci(H,4)));
+                if (unTAGD(Ci(decHref(T),1)) == SEPAt ) {
+                    //fprintf(stdout,"dbpq  EXPSp-SEPA "); dumpNode(T);
+                    if (Ci(H,3) == 0) { // first sepa
+                        Ci(H,3) = Ci(decHref(T),2);
+                    } else assert(Ci(H,3)==Ci(decHref(T),2),"Sepa Mismatch");
+                    T = Ci(decHref(T),0);
+                    if (unTAGD(Ci(decHref(T),1)) == RPARt ) {// was terminating separator
+                        goto finaliseList;
+                    }
+                    S = H;
+                    GOTOp(EXPx);
+                }
+                if (unTAGD(Ci(decHref(T),1)) == RPARt ) {
+                    //fprintf(stdout,"dbpq  EXPSp-RPAR "); dumpNode(T);
+                    finaliseList:
+                    assert(Ci(H,2)==invpar(Ci(decHref(T),2)), "Rpar Mismatch");
+                    T = Ci(decHref(T),0);
+                    //U=revNXT(Ci(H,V4)); growNode(); growTval(parSepaSym(decDta(Ci(H,V2)),decDta(Ci(H,V3)))); growNodeLst(U)); U = encHref(placeGrown(0,0));
+                    X = revLLst(Ci(H,4),2);
+                    U = encHref(tNODE(EXPSh,parSepaSym(unTAGD(Ci(H,2)),unTAGD(Ci(H,3))), X,asNUM(lenLLst(X,2))));
+                    //fprintf(stdout,"dbpq  EXPSp>> "); dumpNode(U);
+                    /*if (arity(h = decHref(U))==2) { // reduce {;}(``(...)) => {;}(...)
+                        h = decHref(Ci(h,1));
+                        if (Ci(h,0)==UNITs) {
+                            Ci(h,0) = Ci(decHref(U),0);
+                            U = encHref(h);
+                        }
+                    }*/
+                    RETURNp; //{;}(...)
+                }
+                assert(unTAGD(Ci(decHref(T),1))!=EOFt,"Unexpected EOF in parse");
+                error("What's all this then in parse (2)");
+            case DONE:
+                HUnsubscribe(&S,&H);
+                TUnsubscribe(&T,&U,&X);
+                return U;
+            default:
+            error("What's all this then in parse (3)");
+        }
+    }
+}
+
+/*****************************************\
+|***               Init                ***|
+\*****************************************/
+
+char *nm[50];
+char *dumpConst(tval t) {
+    int x = unTAGD(t);
+    tokenTs;
+    pstateTs;
+    if (x<MaxPstateT) return nm[x];
+    if (x==1073741823) return ("BIGNEG");
+    tval tt = get(rev_db,0,tvalKey,(key)(tval)((x<<2)|SYM));
+    return tt ? (char *)c(decHref(tt)) : "%";
+}
+
+void init() {
+    assert(sizeof(hdr)==16,"Bad sizeof hdr: %ld (!=16)\n", sizeof(hdr));
+
+    memLo = bodiesHi = (byte *)malloc(MEMSIZE);
+    memHi = hdrsLo = ((href)(memLo+MEMSIZE));
+    freeHdrs = noh;
+    resetBigNodes();
+    anchdNodes = 0;
+    growing = 0;
+
+    assert(((ulong)memHi&3)==0,"Headers not on word-boundary: %lx\n",(ulong)memHi);
+
+    db = noh; HSubscribe(&db);
+    Builtins = noh; HSubscribe(&Builtins);
+    Bag = noh; HSubscribe(&Bag);
+    grCache = noh; HSubscribe(&grCache);
+
+    //Stacks = noh; //  not subscribed, has own mark
+
+    allocHdrs(NofAllocHdrs);
+
+    Bag = newAnchrd(0,BAGSZ*sizeof(idx),1);
+    Stacks = newAnchrd(0,STKSZ*sizeof(tval),1);
+
+    db = new(10,0,1);
+    // sym_db is an array of Poolbits^2 tables, each is a KV-store string(name) => sym
+    Ci(db,0) = encHref(sym_db = new(pow2(POOLBITS),0,1));
+    // all db's except sym_db are KV stores  sym => val except rdr_db which uses (reader) strings
+    Ci(db,1) = encHref(rdr_db = mkTable(3,noh, tvalKey));
+    Ci(db,2) = encHref(rev_db = mkTable(6,noh, tvalKey));
+    Ci(db,6) = encHref(pt_db = mkTable(5,noh, tvalKey));
+    Ci(db,3) = encHref(lo_db = mkTable(4,noh, tvalKey));
+    Ci(db,4) = encHref(dlgt_db = mkTable(4,noh, tvalKey));
+    Ci(db,5) = encHref(env_db = mkTable(4,noh, tvalKey));
+
+    Ci(sym_db,BUILTINpool)  = encHref(mkTable(4,noh, strKey));
+    Ci(sym_db,RDRpool)      = encHref(mkTable(4,noh, strKey));
+    Ci(sym_db,PARSERpool)   = encHref(mkTable(4,noh, strKey));
+    Ci(sym_db,LOpool)       = encHref(mkTable(4,noh, strKey));
+    Ci(sym_db,DLGTpool)     = encHref(mkTable(4,noh, strKey));
+    Ci(sym_db,OPpool)       = encHref(mkTable(4,noh, strKey));
+
+    initBuiltins();
+    initStacks();
+    initScanner(&scanoptions);
+    initParserHooks();
+}
+/*****************************************\
+|***               Main                ***|
+\*****************************************/
+
+int main(int argc, char *argv[]) {
+    //defaults
+    MEMSIZE = 300*1024;
+    BAGSZ = 512; // nodes
+    STKSZ = 512; // nodes
+    NofAllocHdrs = 50;
+
+    int i=1;
+    while (i<argc && argv[i][0]=='-') {
+        switch (argv[i][1]) {
+            case 'M':  sscanf(argv[++i], "%i", &MEMSIZE); MEMSIZE*=100*1024; i++; break;
+            case 'B':  sscanf(argv[++i], "%i", &BAGSZ); i++; break;
+            case 'S':  sscanf(argv[++i], "%i", &STKSZ); i++; break;
+            case '?':
+                printf(
+                        "-M nnn       set memory size to nnn*100Kb\n"
+                        "-S nn        set stacks (S+R) depth to nn\n"
+                        "-B nn        set gc bag to nn elements (speeds up GC)\n"
+                        "(file obj)*  read+scan/parse file then interpr named object\n"
+                );
+                exit(0);
+        }
+    }
+    init();
+    pushS 0;
+    for (; i<argc;) { // => cli args
+        topS = tNODEt(mkStrNd(argv[i++]), topS);
+    }
+    Fopen("boot");
+    tval T; TSubscribe(&T);
+    T = scan(&scanoptions);
+    dumpLList(0,T,0);
+    T = parse(T);
+    dumpTree(T);
 }
